@@ -1,0 +1,16 @@
+# Learning entry, decisions confirmed 2026-12-20.
+# artifacts/ will be the template's bundled suite, disclosed in README/Writeup;
+# the official dev set was not run (no Docker), so no dev scores exist.
+# model_api must be one of the 11 official google-cloud/<id> models.
+# Choice rationale (confirmed 2026-12-20, low-cost option):
+#   google-cloud/gemini-3.8-flash - low cost, fast; good default for a
+#     learning entry where Stage 2 cost efficiency is part of the rubric.
+#   Alternative: a stronger model (e.g. claude-opus-5-5 class) raises the
+#     ceiling but costs more per task; our harness has never run on either,
+#     so this is a judgment call, not a measured one.
+# Exact id verified in docs/models.md (local clone, 2026-12-20);
+# re-check against the live docs once more at submit time.
+name: declared-deliverables-learning-harness
+model_api: google-cloud/gemini-3.8-flash
+install: "pip install -r requirements.txt"
+serve: "python3 serve.py"
