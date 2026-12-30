@@ -1,4 +1,4 @@
-"""改进A+B+C（v2）的 mock 测试：假 session（内存文件系统）+ 假模型（脚本化回复）。
+"""v4 verify_only 候选（轻核查+压缩）的 mock 测试：假 session（内存文件系统）+ 假模型（脚本化回复）。
 
 不联网、不调真实模型 API。运行：python3 test_harness.py
 """
@@ -19,8 +19,8 @@ from harness import (
     estimate_size,
     extract_deliverables,
     extract_input_paths,
+    extract_output_dirs,
     merge_checklist,
-    parse_declaration,
     solve,
     summarize_messages,
     validate_content,
@@ -51,6 +51,10 @@ class FakeSession:
     async def exec(self, command):
         # 只模拟 harness 核查用的 test -s，其余命令假装成功
         parts = shlex.split(command)
+        if parts[:2] == ["test", "-d"]:
+            path = parts[2]
+            ok = any(k.startswith(path) and v for k, v in self.files.items())
+            return {"exit_code": 0 if ok else 1, "output": ""}
         if parts[:2] == ["test", "-s"]:
             path = parts[-1]
             ok = bool(self.files.get(path))
@@ -172,44 +176,27 @@ async def test_wrap_up_skips_check():
     print("PASS wrap-up 阶段跳过核查直接交卷")
 
 
-DECLARATION = (
-    "PLAN: read input, compute, write memo and calc\n"
-    "PLAN: check units and magnitudes\n"
-    "DELIVERABLE: /app/files/memo.md\n"
-    "DELIVERABLE: /app/files/calc.py"
-)
+OPENING = "Starting work now."
 
 
-async def test_parse_declaration():
-    plan, declared = parse_declaration(
-        DECLARATION + "\nDELIVERABLE: `/app/files/memo.md`\n"
-        "DELIVERABLE: /app/files/extra.txt.\nSome prose /app/not-a-decl.md"
-    )
-    assert plan == [
-        "read input, compute, write memo and calc",
-        "check units and magnitudes",
-    ], plan
-    # 去重、剥反引号与尾标点；正文里随手写的路径不算声明
-    assert declared == [
-        "/app/files/memo.md",
-        "/app/files/calc.py",
-        "/app/files/extra.txt",
-    ], declared
-    assert parse_declaration("no declaration here") == ([], [])
-    # 系统提示词确实要求了声明格式与单位检查（v3 减负：无 PLAN 要求）
-    assert "DELIVERABLE: /absolute/path" in SYSTEM
-    assert "units" in SYSTEM and "PLAN:" not in SYSTEM
-    print("PASS 计划/声明解析正确，提示词含声明格式与单位检查")
+async def test_no_declaration_protocol():
+    # v4：系统提示词与 Kaggle 实测 SYSTEM_MINIMAL 逐字一致，
+    # 不要求 DELIVERABLE/PLAN 声明。
+    assert SYSTEM == (
+        "You are an expert engineer in a Linux container. Complete the task "
+        "using the tools. When done, reply without a tool call with a summary."
+    ), SYSTEM
+    assert "DELIVERABLE" not in SYSTEM and "PLAN:" not in SYSTEM
+    print("PASS v4 无声明协议，提示词为实测 minimal 版")
 
 
-async def test_declared_check_ignores_input_file():
-    # 改进B核心：按声明核查，输入文件 /app/data.csv 不存在也不误报。
-    # （改进A正则提取会把 data.csv 算进去，这里若误报就会触发补做。）
+async def test_verify_check_ignores_input_file():
+    # v4核心：提取清单扣输入白名单，输入文件不存在也不误报。
     session = FakeSession({})  # 注意：没有 /app/data.csv
     model = FakeModel(
         [
             {
-                "content": DECLARATION,
+                "content": OPENING,
                 "tool_calls": [write_call("1", "/app/files/memo.md", "# memo\n\nBeam check summary with results.")],
             },
             {
@@ -222,17 +209,16 @@ async def test_declared_check_ignores_input_file():
     result = await solve(session, model)
     assert result == "Memo and calc done.", result
     assert len(model.seen) == 3  # 无补做轮次
-    assert any("declared deliverables" in log for log in session.logs)
-    print("PASS 按声明核查，输入文件不误报")
+    print("PASS 轻核查按提取清单，输入文件不误报")
 
 
-async def test_declared_missing_triggers_repair():
-    # 声明了两项只写一项就交卷：反馈点名声明中缺失项，不提输入文件
+async def test_missing_item_triggers_repair():
+    # 只写一项就交卷：反馈点名提取清单中缺失项，不提输入文件
     session = FakeSession({})
     model = FakeModel(
         [
             {
-                "content": DECLARATION,
+                "content": OPENING,
                 "tool_calls": [write_call("1", "/app/files/memo.md", "# memo\n\nBeam check summary with results.")],
             },
             done("Memo done."),
@@ -248,12 +234,12 @@ async def test_declared_missing_triggers_repair():
     feedback = model.seen[2][-1]["content"]
     assert "/app/files/calc.py" in feedback, feedback
     assert "/app/data.csv" not in feedback, feedback
-    print("PASS 声明缺失项触发补做，反馈不误报输入文件")
+    print("PASS 缺失项触发补做，反馈不误报输入文件")
 
 
-async def test_no_declaration_falls_back_to_extraction():
-    # 模型不声明：退化为正则提取，但 v2 输入白名单把 data.csv 摘掉，
-    # 不再误报输入文件；提取到的真交付物缺失仍触发补做。
+async def test_extraction_checklist_with_whitelist():
+    # 清单=题目提取-输入白名单：data.csv 被摘掉不误报，
+    # 真交付物缺失仍触发补做。
     session = FakeSession(
         {"/app/files/memo.md": "# memo\n\nBeam check summary with results."}
     )  # calc.py 与 data.csv 都缺失
@@ -272,15 +258,16 @@ async def test_no_declaration_falls_back_to_extraction():
     feedback = model.seen[1][-1]["content"]
     assert "/app/files/calc.py" in feedback, feedback  # 提取清单补漏
     assert "/app/data.csv" not in feedback, feedback    # 白名单不误报
-    print("PASS 无声明时退化为提取核查，输入白名单不误报")
+    print("PASS 提取清单核查，输入白名单不误报")
 
 
-async def test_plan_only_first_reply_continues():
-    # 模型第一轮只给计划+声明、不调工具：不当交卷，缺失反馈逼它开工
+async def test_text_only_first_reply_triggers_repair():
+    # 模型第一轮只回纯文字、不调工具：不当交卷，缺失反馈逼它开工
+    # （v4 无开工提醒，这轮算补做轮次——与 v3 的已知差别）
     session = FakeSession({})
     model = FakeModel(
         [
-            {"content": DECLARATION, "tool_calls": []},
+            {"content": OPENING, "tool_calls": []},
             {
                 "content": "",
                 "tool_calls": [
@@ -294,7 +281,7 @@ async def test_plan_only_first_reply_continues():
     result = await solve(session, model)
     assert result == "Memo and calc done.", result
     assert len(model.seen) == 3
-    print("PASS 只给计划不算交卷，核查反馈促其开工")
+    print("PASS 纯文字不算交卷，核查反馈促其开工")
 
 
 def long_messages():
@@ -303,7 +290,7 @@ def long_messages():
         {"role": "user", "content": INSTRUCTION},
         {
             "role": "assistant",
-            "content": DECLARATION,
+            "content": OPENING,
             "tool_calls": [write_call("1", "/app/files/memo.md", "# memo\n\nBeam check summary with results.")],
         },
         {"role": "tool", "tool_call_id": "1", "content": "wrote 6 bytes"},
@@ -334,15 +321,10 @@ async def test_compact_keeps_head_and_recent():
     joined = "\n".join(m.get("content") or "" for m in new)
     assert new[0]["content"] == SYSTEM           # 系统提示保留
     assert INSTRUCTION in joined                  # 题目保留
-    assert "DELIVERABLE: /app/files/calc.py" in joined  # 声明清单保留
-    assert "PLAN: read input" in joined           # 计划保留
     assert "RECENT-MARKER" in joined              # 最近轮次保留
     assert "filler filler" not in joined          # 中间填充被压掉
     assert estimate_size(new) < estimate_size(msgs)
-    # 保留的声明消息不能带孤儿 tool_calls
-    decl = [m for m in new if "DELIVERABLE:" in (m.get("content") or "")]
-    assert decl and not decl[0].get("tool_calls")
-    print("PASS 超阈值压缩：系统/题目/计划/声明/最近轮次保留，中间填充压掉")
+    print("PASS 超阈值压缩：系统/题目/最近轮次保留，中间填充压掉")
 
 
 async def test_compact_summary_keeps_values():
@@ -363,12 +345,12 @@ async def test_no_compact_under_limit():
     print("PASS 未超阈值不压缩")
 
 
-async def test_compaction_then_declared_check_still_works():
-    # 集成：多轮大输出触发压缩后交卷缺 calc.py，核查仍按声明
+async def test_compaction_then_check_still_works():
+    # 集成：多轮大输出触发压缩后交卷缺 calc.py，核查仍按提取清单
     # 点名 calc.py 且不误报输入文件 data.csv，补齐后正常结束。
     session = FakeSession({})
     script = [{
-        "content": DECLARATION,
+        "content": OPENING,
         "tool_calls": [write_call("1", "/app/files/memo.md", "# memo\n\nBeam check summary with results.")],
     }]
     for i in range(5):
@@ -387,16 +369,14 @@ async def test_compaction_then_declared_check_still_works():
                          keep_recent_messages=4)
     assert result == "Memo and calc done.", result
     assert any("context compacted" in log for log in session.logs), session.logs
-    # 压缩确实发生过，且压缩后的上下文里声明还在
     later = model.seen[-2]
     joined = "\n".join(m.get("content") or "" for m in later)
     assert "[context summary]" in joined and "128.5 kN·m" in joined
-    assert "DELIVERABLE: /app/files/calc.py" in joined
-    # 核查反馈按声明点名，不误报输入文件
+    # 核查反馈按提取清单点名，不误报输入文件
     feedback = later[-1]["content"]
     assert "/app/files/calc.py" in feedback, feedback
     assert "/app/data.csv" not in feedback, feedback
-    print("PASS 压缩后核查仍按声明工作，反馈不误报输入文件")
+    print("PASS 压缩后核查仍工作，反馈不误报输入文件")
 
 
 class RealBashSession:
@@ -463,7 +443,7 @@ async def test_invalid_content_triggers_named_repair():
     session = FakeSession({})
     model = FakeModel(
         [
-            {"content": DECLARATION, "tool_calls": [
+            {"content": OPENING, "tool_calls": [
                 write_call("1", "/app/files/memo.md",
                            "# memo\n\nBeam check summary with results."),
                 write_call("2", "/app/files/calc.py", "def broken(:"),
@@ -489,24 +469,22 @@ async def test_input_whitelist_and_merge():
     assert extract_input_paths(
         "Write results to /app/out.md. See /app/notes.txt for context."
     ) == []
-    # 声明 ∪ 提取 − 白名单；声明项命中白名单也保留（原地改写任务）
+    # v4 清单 = 提取 − 白名单
     merged = merge_checklist(
-        ["/app/files/memo.md"],
+        [],
         ["/app/files/memo.md", "/app/files/calc.py", "/app/data.csv"],
         ["/app/data.csv"],
     )
     assert merged == ["/app/files/memo.md", "/app/files/calc.py"], merged
-    assert merge_checklist(["/app/data.csv"], ["/app/data.csv"],
-                           ["/app/data.csv"]) == ["/app/data.csv"]
-    print("PASS B+ 输入白名单提取与清单合并（声明优先于白名单）")
+    print("PASS 输入白名单提取与清单合并")
 
 
-async def test_undeclared_deliverable_caught_by_cross_check():
-    # 模型只声明 memo、漏声明 calc：v1 查不到 calc，v2 提取补漏抓住
+async def test_extraction_catches_all_deliverables():
+    # 模型只写 memo 就交卷：提取清单抓住 calc，不依赖模型声明
     session = FakeSession({})
     model = FakeModel(
         [
-            {"content": "PLAN: write memo\nDELIVERABLE: /app/files/memo.md",
+            {"content": "Writing the memo first.",
              "tool_calls": [write_call(
                  "1", "/app/files/memo.md",
                  "# memo\n\nBeam check summary with results.")]},
@@ -521,7 +499,7 @@ async def test_undeclared_deliverable_caught_by_cross_check():
     feedback = model.seen[2][-1]["content"]
     assert "/app/files/calc.py" in feedback, feedback
     assert "/app/data.csv" not in feedback, feedback
-    print("PASS B+ 漏声明交付物被交叉核查抓住，输入不误报")
+    print("PASS 提取清单抓住全部交付物，输入不误报")
 
 
 async def test_summary_rationale_and_new_units():
@@ -577,29 +555,26 @@ async def test_path_regex_plus_sign():
     print("PASS v3 路径正则认 '+'，提取与白名单不截断")
 
 
-async def test_start_nudge_does_not_consume_repair():
-    # heat/load 模式：声明后回纯文字两次，第三次才发工具调用。
-    # 开工提醒不耗补做轮次，之后正常写完交卷，无补做反馈出现。
-    session = FakeSession({})
-    model = FakeModel(
-        [
-            {"content": DECLARATION, "tool_calls": []},
-            {"content": "I will start now.", "tool_calls": []},
-            {"content": "", "tool_calls": [
-                write_call("1", "/app/files/memo.md",
-                           "# memo\n\nBeam check summary with results."),
-                write_call("2", "/app/files/calc.py", "print(1)"),
-            ]},
-            done("Memo and calc done."),
-        ]
-    )
+async def test_empty_checklist_is_minimal():
+    # 题目没写明绝对路径：清单为空，退化 minimal 直接交卷不核查。
+    session = FakeSession({}, instruction="Compute the deflection and summarise.")
+    model = FakeModel([done("Deflection is 12.3 mm.")])
     result = await solve(session, model)
-    assert result == "Memo and calc done.", result
-    nudges = [m["content"] for m in model.seen[-1]
-              if m.get("role") == "user" and "[not started]" in m["content"]]
-    assert len(nudges) == 2, nudges
-    assert not any("repair round" in log for log in session.logs)
-    print("PASS v3 只声明没开工走开工提醒，不耗补做轮次")
+    assert result == "Deflection is 12.3 mm.", result
+    assert len(model.seen) == 1
+    print("PASS 清单为空退化 minimal，不核查不补做")
+
+
+async def test_declaration_lines_ignored():
+    # 模型自发写 DELIVERABLE 行也不改变清单：清单只由题目决定，
+    # 写了假路径不会被核查、漏写的真交付物仍被抓住。
+    session = FakeSession({"/app/files/memo.md": "# memo\n\nBeam check summary with results.",
+                           "/app/files/calc.py": "print(1)"})
+    model = FakeModel([done("DELIVERABLE: /app/fake/only.md\nAll done.")])
+    result = await solve(session, model)
+    assert "All done." in result, result
+    assert len(model.seen) == 1  # 假声明路径未触发补做
+    print("PASS 模型自发声明行被忽略，清单只由题目决定")
 
 
 async def test_repair_feedback_is_executable():
@@ -624,7 +599,7 @@ async def test_malformed_tool_calls_do_not_crash():
     session = FakeSession({})
     model = FakeModel(
         [
-            {"content": DECLARATION, "tool_calls": [
+            {"content": OPENING, "tool_calls": [
                 {"id": "1", "function": {
                     "name": "write_file",
                     "arguments": json.dumps(json.dumps(
@@ -661,11 +636,30 @@ async def test_malformed_tool_calls_do_not_crash():
 
 
 async def test_slim_system_prompt():
-    # v3 减负：提示词明显短于 v2（约 1000 字符），且不要求 PLAN
-    assert len(SYSTEM) < 650, len(SYSTEM)
-    assert "PLAN:" not in SYSTEM
-    assert "not started" in SYSTEM  # 声明后停的后果写明
-    print(f"PASS v3 系统提示词减负（{len(SYSTEM)} 字符，无 PLAN 要求）")
+    assert len(SYSTEM) < 200, len(SYSTEM)
+    print(f"PASS v4 系统提示词为 minimal 轻版（{len(SYSTEM)} 字符）")
+
+
+async def test_output_dir_extraction_and_check():
+    # 官方 dev 集 14/29 题是目录型交付物：产出句中的目录进清单，
+    # 输入目录不进；目录空/缺失触发补做，写了文件后通过。
+    instr = ("Input files are in /app/inputs/. "
+             "Write your deliverables to /app/files/ when done.")
+    assert extract_output_dirs(instr) == ["/app/files/"], extract_output_dirs(instr)
+    session = FakeSession({}, instruction=instr)
+    model = FakeModel([
+        done("done"),
+        {"content": "", "tool_calls": [
+            write_call("1", "/app/files/memo.md",
+                       "# memo\n\nBeam check summary with results.")]},
+        done("really done"),
+    ])
+    result = await solve(session, model)
+    assert result == "really done", result
+    feedback = model.seen[1][-1]["content"]
+    assert "/app/files/" in feedback and "directory" in feedback, feedback
+    assert "/app/inputs/" not in feedback, feedback
+    print("PASS 目录型交付物提取与核查，输入目录不误报")
 
 
 async def main():
@@ -675,28 +669,30 @@ async def main():
     await test_missing_after_max_rounds_reports_and_ends()
     await test_empty_file_counts_as_missing()
     await test_wrap_up_skips_check()
-    await test_parse_declaration()
-    await test_declared_check_ignores_input_file()
-    await test_declared_missing_triggers_repair()
-    await test_no_declaration_falls_back_to_extraction()
-    await test_plan_only_first_reply_continues()
+    await test_no_declaration_protocol()
+    await test_verify_check_ignores_input_file()
+    await test_missing_item_triggers_repair()
+    await test_extraction_checklist_with_whitelist()
+    await test_text_only_first_reply_triggers_repair()
     await test_compact_keeps_head_and_recent()
     await test_compact_summary_keeps_values()
     await test_no_compact_under_limit()
-    await test_compaction_then_declared_check_still_works()
+    await test_compaction_then_check_still_works()
     await test_check_deliverables_real_bash()
     await test_validate_content_by_extension()
     await test_invalid_content_triggers_named_repair()
     await test_input_whitelist_and_merge()
-    await test_undeclared_deliverable_caught_by_cross_check()
+    await test_extraction_catches_all_deliverables()
     await test_summary_rationale_and_new_units()
     await test_summary_caps_configurable()
     await test_path_regex_plus_sign()
-    await test_start_nudge_does_not_consume_repair()
+    await test_empty_checklist_is_minimal()
+    await test_declaration_lines_ignored()
     await test_repair_feedback_is_executable()
     await test_malformed_tool_calls_do_not_crash()
     await test_slim_system_prompt()
-    print("\n全部 27 个用例通过（改进A 6 + 改进B 5 + 改进C 4 + 真bash 1 + v2 A+/B+/C+ 6 + v3 轻量 5）")
+    await test_output_dir_extraction_and_check()
+    print("\n全部 29 个用例通过（v4 verify_only 候选：轻核查+内容校验+压缩+真bash）")
 
 
 if __name__ == "__main__":

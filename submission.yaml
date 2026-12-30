@@ -10,7 +10,7 @@
 #     so this is a judgment call, not a measured one.
 # Exact id verified in docs/models.md (local clone, 2026-12-20);
 # re-check against the live docs once more at submit time.
-name: declared-deliverables-learning-harness
+name: light-verification-learning-harness
 model_api: google-cloud/gemini-3.8-flash
 install: "pip install -r requirements.txt"
 serve: "python3 serve.py"

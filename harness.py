@@ -1,54 +1,36 @@
-"""学习版 harness 核心：agent 工具循环 + 改进A/B/C（v3 轻量版）。
+"""学习版 harness 核心：agent 工具循环 + 轻核查（v4 verify_only 候选）。
 
-v3（stage6）由 2026-12-18 Kaggle 7B 负结果驱动（8 题 minimal
-14/16、v1 9/16、v2 7/16；补做 10 个 run 无一恢复，内容拦截与
-压缩均为 0）：声明提示词减负（去掉 PLAN 与冗长自查清单，只留
-DELIVERABLE 协议一行）、核查仍只在模型自报完成且确有缺失时
-介入、"只声明没开工"走不耗补做轮次的开工提醒、补做反馈改成
-可执行的逐步指令（必须发工具调用、逐文件动作模板、验证命令），
-并修路径正则不认 '+' 与畸形 tool_call 触发 AttributeError。
+2026-12-29 Kaggle v4 消融（Qwen2.5-7B，8 题 x2 重复）：
+verify_only（minimal 提示词、无声明协议、清单=题目提取-输入白名单、
+内容校验+可执行补做反馈）齐全 31/32、有效 29/32、补做 3 轮，
+优于 minimal 28/32、28/32 与 v3 声明版 26/32、25/32、补做 14 轮。
+结论：拖累强模型的是声明协议，不是核查本身。本候选据此去掉
+DELIVERABLE 声明要求与开工提醒，只保留轻核查；上下文压缩保留
+（v4 的 verify_only 未测压缩，保留是为长任务不爆上下文，属未测项，
+披露时须注明）。运行中出现过 CUDA OOM 提示，个别行影响不明。
 
-v2（stage5）针对 v1 已知局限的实质改进：
-- A+ 内容校验：存在非空之外，按扩展名做轻量内容校验
-  （.py 语法、.json 可解析、.csv 表头+数据行、.md/.txt 最小字数、
-  .zip/.png/.jpg 魔数），失败同样点名（含原因）反馈补做。
-- B+ 声明完整性交叉核查：核查清单 = 声明 ∪ 题目正则提取，
-  但题目明确给出的输入路径进白名单排除——漏声明的交付物
-  不再查不到，输入文件也不误报。声明锁定不变。
-- C+ 摘要增强：规则提取新增"选型理由"句（because/选择/采用等
-  关键词句）、工程单位表扩充（kN/m²、m³、kip、psi 等），
-  各段条数上限可配。
+保留的机制：
+- A 轻核查：模型自报完成时，harness 按题目提取清单（扣输入白名单）
+  逐个 test -s + 按扩展名内容校验；缺失/无效点名反馈可执行补做，
+  上限 2 轮；到上限如实报告；临近超时跳过核查保总结。
+  清单提取为空时退化为 minimal 行为（不核查），不会更差；
+  代价是题目没写明绝对路径的交付物查不到（漏报=minimal），
+  提取误报靠输入白名单缓解但不能根除。
+- C 上下文压缩：超阈值保留系统提示/题目/最近若干条，中间轮次
+  规则提取结构化摘要（步骤、带单位数值、文件、理由、未决问题），
+  零模型调用、数值逐字摘录。核查清单在 harness 变量里，
+  压缩不影响核查。
 
-改进C：上下文智能压缩。minimal 式粗暴截断旧消息会丢计划、交付物
-清单和中间结论；这里超阈值时保留系统提示/题目/声明/最近若干条，
-中间轮次由 harness 规则提取为结构化摘要（已完成步骤、关键数值与
-单位、文件产出、未决问题）。规则提取不花模型调用、结果可测；
-真实接入时也可换成模型生成摘要，保留区逻辑不变。
-
-改进B：在改进A基础上，系统提示词要求模型开工前先列计划并用
-`DELIVERABLE: /path` 逐行声明交付物清单，harness 解析声明并优先
-按声明核查——解决改进A正则提取把题目里的输入文件误算成交付物的问题。
-模型没声明时退化为改进A的正则提取，不会更差。提示词同时加入工程
-检查：单位核对、量级 sanity check、交付前自查清单。
-
-为什么写成与模型/容器解耦的核心：
-- minimal 的问题不在循环本身，而在结束逻辑：模型一回复纯文字（无 tool_calls）
-  就直接交卷，完全信任模型自报完成。文件写错路径、漏写、写了空文件，
-  都会在自动检查里直接 0 分，harness 却毫无察觉。
-- 改进A：在接受"做完了"之前，harness 自己核查交付物文件是否存在且非空；
-  缺失就把缺失项明确反馈给模型继续补做；补做轮次设上限防死循环；
-  到上限仍缺失则结束并在最终总结里如实报告缺失（不假装完成）。
-- 解耦后可以用假 session / 假模型做 mock 测试，不联网、不调真实 API；
-  接入真实评测时，把 model_call 换成模型 API 调用、session 换成
-  taskbridge Session 即可，核查逻辑原样复用。
+与模型/容器解耦：可用假 session / 假模型 mock 测试；接入真实
+评测时换 model_call 与 session 即可。
 
 session 接口（与 taskbridge.Session 对齐的子集）：
-  session.instruction: str          题目原文
-  session.workdir: str              工作目录
-  session.time_left() -> float|None 剩余秒数
+  session.instruction: str
+  session.workdir: str
+  session.time_left() -> float|None
   await session.exec(cmd) -> {"exit_code": int, "output": str}
   await session.read_file(path) -> bytes
-  await session.write_file(path, content) -> int（写入字节数）
+  await session.write_file(path, content) -> int
   await session.log(msg)
 
 model_call 接口：
@@ -78,48 +60,13 @@ WRAP_UP_SEC = 240
 CONTEXT_LIMIT_CHARS = 400_000
 KEEP_RECENT_MESSAGES = 12
 
-# 改进B 系统提示词（v3 减负版）：只保留声明协议 + 最小工程要求。
-# v2 提示词要求 PLAN 行 + 单位清单 + 交付前自查清单，2026-12-18
-# 7B 实测里它与"声明后停、整题 0 文件"高度相关（heat/load 两题
-# v1/v2 均声明后无工具调用、补做两轮仍 0 文件，而 minimal 短
-# 提示词同题 2/2）：协议负担挤占了工具调用的发出。v3 删 PLAN、
-# 单位/自查各压成半句，声明格式不变（机器可解析是核查依据，
-# 这条不能减）。声明只列交付物、不列输入文件——模型读过题目，
-# 知道哪个是输入哪个是产出，这正是它比正则提取准的地方。
+# v4 verify_only 系统提示词：与 Kaggle v4 实测的 SYSTEM_MINIMAL
+# 逐字一致，不加声明协议、不加单位/自查清单——证据只支持这个
+# 轻提示词+轻核查的组合，任何加料都是未测变体。
 SYSTEM = (
-    "You are an expert engineer working on a task in a Linux container. "
-    "Start working with tool calls in your first reply; in that same "
-    "reply also list every file you must produce as lines of the form "
-    "'DELIVERABLE: /absolute/path' (one per line, deliverables only, "
-    "not input files). A reply with only that list and no tool call "
-    "counts as not started. "
-    "Compute with code, check units and order of magnitude, and write "
-    "each deliverable at the exact path and format the task asks. "
-    "When every deliverable is written, reply without a tool call: a "
-    "short summary with the key results and their units."
+    "You are an expert engineer in a Linux container. Complete the task "
+    "using the tools. When done, reply without a tool call with a summary."
 )
-
-# 解析模型声明：PLAN: 行（计划，供日志/复盘）与 DELIVERABLE: 行（核查清单）。
-_PLAN_RE = re.compile(r"^\s*PLAN:\s*(.+?)\s*$", re.MULTILINE)
-_DECLARED_RE = re.compile(r"^\s*DELIVERABLE:\s*`?(/[^\s`]+)`?\s*$", re.MULTILINE)
-
-
-def parse_declaration(content):
-    """从模型回复解析 (plan_lines, declared_deliverables)，去重保序。
-
-    路径尾部的标点（句号/逗号/分号）剥掉：模型偶尔会写
-    'DELIVERABLE: /app/report.md.'，那不是路径的一部分。
-    """
-    if not isinstance(content, str):
-        content = "" if content is None else str(content)
-    plan = [line.strip() for line in _PLAN_RE.findall(content)]
-    seen, declared = set(), []
-    for p in _DECLARED_RE.findall(content):
-        p = p.rstrip(".,;")
-        if p not in seen:
-            seen.add(p)
-            declared.append(p)
-    return plan, declared
 
 # 从题目原文提取交付物路径：只认带扩展名的绝对路径（如 /app/files/report.md）。
 # 保守提取的原因：误报（把输入文件当交付物）会逼模型去"补"一个不该改的文件；
@@ -178,12 +125,35 @@ def extract_input_paths(instruction):
     return out
 
 
-def merge_checklist(declared, extracted, input_paths):
-    """合并核查清单：声明 ∪ 提取，提取项先扣输入白名单。
+# ---- 目录型交付物 ----
+# 官方 dev_set.yaml（29 题）里 14 题 deliverables 只有目录
+# （如 /app/files/）、12 题是 submission.zip、仅 3 题是单个文件。
+# v4 玩具题全是明确文件路径，提取清单在那里成立；真实题目若只
+# 给输出目录，文件提取会漏查。故补目录提取：只认带产出信号词
+# 句中、以 / 结尾的绝对路径，核查目录存在且至少含一个文件。
+# 输入目录（无产出信号）不进清单，避免误报。未在真实模型上测过，
+# 属候选改进，披露时须注明。
+_DIR_RE = re.compile(r"/[\w.+@%~-]+(?:/[\w.+@%~-]+)*/")
 
-    顺序：声明在前（模型判断优先），提取补漏在后。
-    声明项即使命中白名单也保留——模型显式声明要产出它，
-    可能是原地改写输入文件的任务，白名单不该覆盖声明。
+def extract_output_dirs(instruction):
+    """提取题目明确给出的输出目录（产出句中以 / 结尾的绝对路径）。"""
+    seen, out = set(), []
+    for sentence in re.split(r"(?<=[.!?。！？])\s+|\n", instruction or ""):
+        if not _OUTPUT_SIGNAL_RE.search(sentence):
+            continue
+        for d in _DIR_RE.findall(sentence):
+            if d not in seen:
+                seen.add(d)
+                out.append(d)
+    return out
+
+
+def merge_checklist(declared, extracted, input_paths):
+    """合并核查清单：提取项扣输入白名单（v4 候选 declared 恒为 []）。
+
+    declared 参数保留只为兼容旧调用/测试；候选版不解析声明，
+    清单完全由题目提取决定，模型无法靠改清单蒙混过关，
+    代价是题目未写明路径的交付物不在清单里。
     """
     inputs = set(input_paths)
     seen, out = set(), []
@@ -251,6 +221,16 @@ async def check_deliverables_detailed(session, paths):
     """
     problems = {}
     for p in paths:
+        if p.endswith("/"):
+            # 目录型交付物：存在且至少含一个文件才算通过。
+            result = await session.exec(
+                f"test -d {shlex.quote(p)} && "
+                f"[ -n \"$(find {shlex.quote(p)} -type f -print -quit "
+                f"2>/dev/null)\" ]"
+            )
+            if result["exit_code"] != 0:
+                problems[p] = "missing or empty directory"
+            continue
         # 注意：bash 内置 test 不支持 `--` 分隔符，`test -s -- path`
         # 恒报 binary operator expected（退出码2），会误判全部缺失。
         # 路径已 shlex.quote 转义，空格/特殊字符安全，无需 `--`。
@@ -385,7 +365,7 @@ def summarize_messages(messages, caps=None):
 
     为什么规则提取而非让模型总结：零额外调用、结果确定可测，
     且关键数值/路径是原文摘录不会被模型改写错。代价是语义理解弱，
-    所以只摘可机械识别的事实，其余丢弃——保留区（题目/声明/
+    所以只摘可机械识别的事实，其余丢弃——保留区（题目/
     最近轮次）才是模型续做的真正依据，摘要是防遗忘的备忘。
     v2 新增选型理由句摘录，补上 v1 最痛的语义丢失（方案为什么
     这么选）；caps 可配各段条数上限，未给的段用默认值。
@@ -431,7 +411,7 @@ def summarize_messages(messages, caps=None):
 
     return (
         "[context summary] Earlier turns were compacted to save context. "
-        "The task, your plan/deliverable declaration, and the most recent "
+        "The task and the most recent "
         "turns are preserved verbatim above/below.\n"
         + section("Completed steps", steps) + "\n"
         + section("Key values (with units)", values) + "\n"
@@ -445,31 +425,20 @@ def compact_messages(messages, limit=CONTEXT_LIMIT_CHARS,
                      keep_recent=KEEP_RECENT_MESSAGES, summary_caps=None):
     """超阈值时压缩中间轮次，返回 (新messages, 是否压缩)。
 
-    保留区：system、题目原文、含 DELIVERABLE 声明的第一条 assistant
-    消息、最近 keep_recent 条。声明消息剥掉 tool_calls 只留文本——
-    它的工具结果在被压缩区，留着 tool_calls 会变成无响应的孤儿调用，
-    多数模型 API 会直接报错。最近区起点若落在 tool 结果上则后移，
-    同理避免孤儿 tool 消息。
+    保留区：system、题目原文、最近 keep_recent 条。最近区起点若
+    落在 tool 结果上则后移，避免孤儿 tool 消息（多数模型 API 会
+    直接报错）。v4 候选无声明消息需要特殊保留。
     """
     if estimate_size(messages) <= limit or len(messages) <= keep_recent + 2:
         return messages, False
     head = list(messages[:2])  # system + 题目
     rest = messages[2:]
-    decl_idx = next(
-        (i for i, m in enumerate(rest)
-         if isinstance(m, dict) and m.get("role") == "assistant"
-         and isinstance(m.get("content"), str)
-         and "DELIVERABLE:" in m["content"]),
-        None,
-    )
-    if decl_idx is not None:
-        head.append({"role": "assistant", "content": rest[decl_idx]["content"]})
     start = max(0, len(rest) - keep_recent)
     while start < len(rest) and isinstance(rest[start], dict) \
             and rest[start].get("role") == "tool":
         start += 1
     recent = rest[start:]
-    middle = [m for i, m in enumerate(rest[:start]) if i != decl_idx]
+    middle = rest[:start]
     if not middle:
         return messages, False
     summary = {"role": "user",
@@ -498,13 +467,21 @@ def build_repair_feedback(problems, round_no=1, no_progress=False):
     """生成补做反馈：点名问题文件 + 逐步可执行指令。"""
     lines = []
     for p, why in problems.items():
+        if p.endswith("/"):
+            lines.append(
+                f"- {p} ({why}): use the write_file tool to write the "
+                f"deliverable file(s) the task asks for under {p}."
+            )
+            continue
         ext = p.rsplit(".", 1)[-1].lower() if "." in p else ""
         hint = _FILE_HINTS.get(ext, "the file the task asks for")
         lines.append(
             f"- {p} ({why}): use the write_file tool with "
             f"path=\"{p}\" and content = {hint}."
         )
-    verify = " && ".join(f"test -s {shlex.quote(p)}" for p in problems)
+    verify = " && ".join(
+        f"test -d {shlex.quote(p)}" if p.endswith("/")
+        else f"test -s {shlex.quote(p)}" for p in problems)
     escalation = (
         "Your previous reply created none of these files. "
         if no_progress else ""
@@ -523,23 +500,6 @@ def build_repair_feedback(problems, round_no=1, no_progress=False):
     )
 
 
-def build_start_nudge(declared):
-    """只声明没开工时的提醒：不算补做轮次，纯粹促其发工具调用。"""
-    listing = "\n".join(f"- {p}" for p in declared)
-    return (
-        "[not started] You declared these deliverables but have not "
-        "called any tool yet:\n" + listing + "\n"
-        "Start now: in this reply, call tools to compute and write "
-        "the first deliverable with write_file. Do not reply with "
-        "text alone."
-    )
-
-
-# 开工提醒上限：提醒两次仍不发工具调用，就回到正常核查/补做
-# 流程（补做反馈更强），避免无限提醒。
-MAX_START_NUDGES = 2
-
-
 async def solve(session, model_call, max_repair_rounds=MAX_REPAIR_ROUNDS,
                 context_limit_chars=CONTEXT_LIMIT_CHARS,
                 keep_recent_messages=KEEP_RECENT_MESSAGES,
@@ -548,23 +508,21 @@ async def solve(session, model_call, max_repair_rounds=MAX_REPAIR_ROUNDS,
 
     返回最终总结字符串。补做耗尽仍有问题时，总结末尾附问题报告。
     """
-    # v2 交叉核查：声明 ∪ 提取 − 输入白名单。声明锁定后不变，
-    # 提取清单只补漏声明的项，白名单挡住输入误报。
+    # v4 轻核查清单：题目提取 − 输入白名单，无声明协议。
     extracted = extract_deliverables(session.instruction)
     input_paths = extract_input_paths(session.instruction)
-    declared = []
+    deliverables = merge_checklist([], extracted, input_paths) \
+        + [d for d in extract_output_dirs(session.instruction)
+           if d not in extracted]
     messages = [
         {"role": "system", "content": SYSTEM},
         {"role": "user", "content": session.instruction},
     ]
     repair_rounds = 0
-    start_nudges = 0
-    tool_calls_made = 0
     last_problems = None
     while True:
         # 改进C：每轮调用前检查上下文，超阈值先压缩再发。
-        # declared 清单存在 harness 变量里不依赖上下文，压缩不会
-        # 影响改进A/B 的核查；声明原文也保留在上下文里供模型对照。
+        # 核查清单存在 harness 变量里不依赖上下文，压缩不影响核查。
         messages, compacted = compact_messages(
             messages, context_limit_chars, keep_recent_messages, summary_caps
         )
@@ -582,20 +540,7 @@ async def solve(session, model_call, max_repair_rounds=MAX_REPAIR_ROUNDS,
         tool_calls = reply.get("tool_calls")
         tool_calls = tool_calls if isinstance(tool_calls, list) else []
 
-        # 改进B：解析声明。只认第一次声明并锁定——之后总结里再列
-        # DELIVERABLE 行（可能只列一部分）不该改动核查清单，
-        # 否则模型可以在交卷时把没做完的项从清单里删掉蒙混过关。
-        if not declared:
-            plan, found = parse_declaration(content)
-            if found:
-                declared = found
-                await session.log(
-                    f"declared deliverables: {declared}; plan: {plan}"
-                )
-        deliverables = merge_checklist(declared, extracted, input_paths)
-
         if tool_calls:
-            tool_calls_made += len(tool_calls)
             messages.append(
                 {"role": "assistant", "content": content, "tool_calls": tool_calls}
             )
@@ -610,25 +555,6 @@ async def solve(session, model_call, max_repair_rounds=MAX_REPAIR_ROUNDS,
                     }
                 )
             continue
-
-        # ---- 只声明没开工：开工提醒，不耗补做轮次 ----
-        # 7B 实测 heat/load 整题 0 文件就是卡在这里：声明后回纯
-        # 文字，旧流程把开工失败当补做耗掉两轮。还没发过任何工具
-        # 调用时这不是"做完漏了"，是"没开始"，提醒它发工具即可；
-        # 提醒上限后回到正常核查/补做。
-        if declared and tool_calls_made == 0 \
-                and start_nudges < MAX_START_NUDGES:
-            left = session.time_left()
-            if left is None or left >= WRAP_UP_SEC:
-                start_nudges += 1
-                await session.log(
-                    f"start nudge {start_nudges}: declared but no tool calls"
-                )
-                messages.append({"role": "assistant", "content": content})
-                messages.append(
-                    {"role": "user", "content": build_start_nudge(declared)}
-                )
-                continue
 
         # ---- 模型自报完成：minimal 在这里直接 return，改进A 先核查 ----
         left = session.time_left()
